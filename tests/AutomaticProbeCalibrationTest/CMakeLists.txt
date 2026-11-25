@@ -1,0 +1,5 @@
+add_executable(AutomaticProbeCalibrationTest main.cpp)
+target_link_libraries(AutomaticProbeCalibrationTest PRIVATE SMRobotSpray::CalibrationInstructionTranslation)
+target_compile_features(AutomaticProbeCalibrationTest PRIVATE cxx_std_17)
+set_target_properties(AutomaticProbeCalibrationTest PROPERTIES FOLDER "SMRobotSpray/Tests")
+add_test(NAME AutomaticProbeCalibration COMMAND AutomaticProbeCalibrationTest)

@@ -102,6 +102,16 @@ namespace smrobot::spray::rotationbody
             const std::vector<RapidSequenceEntry>& sequence,
             std::size_t safetyIndex)
         {
+            if(plan.group.autoSafetyTransitions) {
+                const auto* anchor = TrajectoryGroupEditor::find(plan.group,
+                    sequence[safetyIndex].trajectoryPassId);
+                if(anchor != nullptr && anchor->trajectory.hasValidPoints()) {
+                    return PlanningResult<Eigen::Matrix3d>::success(
+                        (plan.baseFromPlanning * TrajectoryGroupEditor::safetyPosePlanning(
+                            plan.group, anchor->trajectory.linearPoints.front().planningFromTool,
+                            anchor->trajectory.parameters.tiltRadians)).linear());
+                }
+            }
             for(std::size_t index = safetyIndex + 1; index < sequence.size(); ++index) {
                 if(const TrajectoryPass* pass = sequencePass(plan, sequence[index])) {
                     return PlanningResult<Eigen::Matrix3d>::success(
@@ -130,10 +140,22 @@ namespace smrobot::spray::rotationbody
     }
 
     PlanningResult<RapidModule> RapidModuleGenerator::generate(
-        const PublishedTrajectoryPlan& plan,
-        const RapidExportSettings& settings,
-        const std::vector<RapidSequenceEntry>& sequence)
+        const PublishedTrajectoryPlan& inputPlan,
+        const RapidExportSettings& inputSettings,
+        const std::vector<RapidSequenceEntry>& inputSequence)
     {
+        PublishedTrajectoryPlan plan = inputPlan;
+        RapidExportSettings settings = inputSettings;
+        std::vector<RapidSequenceEntry> sequence = inputSequence;
+        if(plan.group.autoSafetyTransitions) {
+            const auto refreshed = TrajectoryGroupEditor::refreshSchedule(plan.group);
+            if(!refreshed) return PlanningResult<RapidModule>::failure(
+                refreshed.error.code, refreshed.error.message);
+            settings.safetyPositionBaseMeters = plan.baseFromPlanning *
+                plan.group.safetyPositionPlanningMeters;
+            settings.safetySpeedMetersPerSecond = plan.group.safetySpeedMetersPerSecond;
+            sequence = TrajectoryGroupEditor::automaticExecutionSequence(plan.group);
+        }
         if(plan.objectId.empty() || !plan.baseFromPlanning.matrix().allFinite() ||
             !settings.safetyPositionBaseMeters.allFinite() ||
             !std::isfinite(settings.safetySpeedMetersPerSecond) ||
@@ -165,6 +187,12 @@ namespace smrobot::spray::rotationbody
 
         constexpr const char* externalAxes =
             "[9E9,9E9,9E9,9E9,9E9,9E9]";
+        if(plan.group.autoSafetyTransitions && plan.group.cycleCount > 1) {
+            const auto singleCycle = sequence;
+            for(std::size_t cycle = 1; cycle < plan.group.cycleCount; ++cycle) {
+                sequence.insert(sequence.end(), singleCycle.begin(), singleCycle.end());
+            }
+        }
         int safetyNumber = 0;
         int trajectoryNumber = 0;
         std::optional<Eigen::Isometry3d> previousTrajectoryEnd;
@@ -267,10 +295,22 @@ namespace smrobot::spray::rotationbody
     }
 
     PlanningResult<RapidModule> RapidModuleGenerator::generateScheme(
-        const PublishedTrajectoryPlan& plan,
-        const RapidExportSettings& settings,
-        const std::vector<RapidSequenceEntry>& sequence)
+        const PublishedTrajectoryPlan& inputPlan,
+        const RapidExportSettings& inputSettings,
+        const std::vector<RapidSequenceEntry>& inputSequence)
     {
+        PublishedTrajectoryPlan plan = inputPlan;
+        RapidExportSettings settings = inputSettings;
+        std::vector<RapidSequenceEntry> sequence = inputSequence;
+        if(plan.group.autoSafetyTransitions) {
+            const auto refreshed = TrajectoryGroupEditor::refreshSchedule(plan.group);
+            if(!refreshed) return PlanningResult<RapidModule>::failure(
+                refreshed.error.code, refreshed.error.message);
+            settings.safetyPositionBaseMeters = plan.baseFromPlanning *
+                plan.group.safetyPositionPlanningMeters;
+            settings.safetySpeedMetersPerSecond = plan.group.safetySpeedMetersPerSecond;
+            sequence = TrajectoryGroupEditor::automaticExecutionSequence(plan.group);
+        }
         if(plan.objectId.empty() || !plan.baseFromPlanning.matrix().allFinite() ||
             !settings.safetyPositionBaseMeters.allFinite() ||
             !std::isfinite(settings.safetySpeedMetersPerSecond) ||
@@ -329,8 +369,10 @@ namespace smrobot::spray::rotationbody
             << ",100,5000,1000];\n";
         controlDeclarations << "    PERS num nTableRPM:="
             << number(positionerRpm) << ";\n"
-            << "    PERS num nSprayTimes:=15;\n"
-            << "    VAR num i;\n";
+            << "    PERS num nSprayTimes:="
+            << (plan.group.autoSafetyTransitions ? plan.group.cycleCount : 15) << ";\n"
+            << "    VAR num i;\n"
+            << "    VAR num nOperatorOK;\n";
 
         constexpr const char* safetyExternalAxes =
             "[9E+09,90.6655,-0.000945636,9E+09,9E+09,9E+09]";
@@ -372,9 +414,16 @@ namespace smrobot::spray::rotationbody
             }
             returnEnd.linear() = end.linear();
 
-            const Eigen::Matrix3d pairSafetyOrientation = orientationWithoutTilt(
-                plan,
-                forward.pass->trajectory.linearPoints.front());
+            if(plan.group.autoSafetyTransitions && !TrajectoryGroupEditor::isContinuousReturn(
+                forward.pass->trajectory, returning.pass->trajectory)) {
+                return PlanningResult<RapidModule>::failure(PlanningErrorCode::InvalidArgument,
+                    "Automatic SprayScheme pairs must form a continuous return without a pose change.");
+            }
+            const Eigen::Matrix3d pairSafetyOrientation = plan.group.autoSafetyTransitions
+                ? (plan.baseFromPlanning * TrajectoryGroupEditor::safetyPosePlanning(plan.group,
+                    forward.pass->trajectory.linearPoints.front().planningFromTool,
+                    forward.pass->trajectory.parameters.tiltRadians)).linear()
+                : orientationWithoutTilt(plan, forward.pass->trajectory.linearPoints.front());
 
             Eigen::Isometry3d safeIn = Eigen::Isometry3d::Identity();
             safeIn.translation() = settings.safetyPositionBaseMeters;
@@ -407,9 +456,11 @@ namespace smrobot::spray::rotationbody
                 << ",fine," << settings.toolDataName << ";\n"
                 << "        MoveJ " << safeOutName
                 << ",vSafeCustom,fine," << settings.toolDataName << ";\n\n";
-            if(pairIndex > 0) {
+            if(pairIndex > 0 || plan.group.autoSafetyTransitions) {
                 sprayProcedure << "        MoveJ " << safeInName
                     << ",vSafeCustom,fine," << settings.toolDataName << ";\n";
+            }
+            if(pairIndex > 0) {
                 firstSprayProcedure << "        MoveJ " << safeInName
                     << ",vSafeCustom,fine," << settings.toolDataName << ";\n";
             }
@@ -441,6 +492,8 @@ namespace smrobot::spray::rotationbody
             << "        IndReset STN1,1\\RefNum:=0\\Short;\n"
             << "        IndCMove STN1,1,nTableRPM * 6;\n"
             << "        WaitTime 3;\n"
+            << "        ! STN1 keeps rotating while the operator confirms on the teach pendant.\n"
+            << "        TPReadFK nOperatorOK,\"STN1 pre-rotation complete. Press OK to start robot.\",\"OK\",\"\",\"\",\"\",\"\";\n"
             << "    ENDPROC\n\n"
             << "    PROC SprayFirst()\n\n"
             << firstSprayProcedure.str()
@@ -459,7 +512,9 @@ namespace smrobot::spray::rotationbody
             << "    ! Generated by RS2026 rotation-body trajectory planning.\n"
             << "    ! Workpiece-local poses are converted with T_base_planning.\n"
             << "    ! nTableRPM is copied from trajectory planning and remains operator-editable.\n"
-            << "    ! nSprayTimes defaults to 15 and remains operator-editable.\n"
+            << (plan.group.autoSafetyTransitions
+                ? "    ! nSprayTimes is copied from the planned group cycle count.\n"
+                : "    ! nSprayTimes defaults to 15 and remains operator-editable.\n")
             << "    ! Verify reachability, collisions, TCP and robot configuration in RobotStudio.\n\n"
             << speedDeclarations.str() << '\n'
             << controlDeclarations.str() << '\n'
